@@ -58,6 +58,7 @@ export class MeetingNotesSession {
   private converter: Converter | null = null;
   private retryDelay = 1000;
   private pending: { version: number; input: SaveNotesInput } | null = null;
+  private imageImports = new Set<Promise<void>>();
   private markerHistory = new Map<string, NoteLink>();
   private markerOrder = new Map<string, number>();
   private markerRoot: MarkerNode = { children: new Map() };
@@ -69,7 +70,7 @@ export class MeetingNotesSession {
   getSnapshot = () => this.snapshot;
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   get dirty() { return this.version !== this.acknowledged; }
-  get canEvict() { return !this.dirty && !this.flight && this.listeners.size === 0 && this.owners === 0; }
+  get canEvict() { return !this.dirty && !this.flight && !this.imageImports.size && this.listeners.size === 0 && this.owners === 0; }
   /** Own a loaded session through the asynchronous render/subscription handoff. */
   retain() {
     this.owners++;
@@ -79,6 +80,16 @@ export class MeetingNotesSession {
   setConverter(converter: Converter) {
     this.converter = converter;
     return () => { if (this.converter === converter) this.converter = null; };
+  }
+  addImageImport(work: () => Promise<void>) {
+    const pending = Promise.resolve().then(work).finally(() => this.imageImports.delete(pending));
+    this.imageImports.add(pending);
+    return pending;
+  }
+  async waitForImageImports() {
+    while (this.imageImports.size) {
+      await Promise.allSettled(this.imageImports);
+    }
   }
   private publish(patch: Partial<NotesSnapshot>) {
     this.snapshot = { ...this.snapshot, ...patch };
@@ -150,7 +161,9 @@ export class MeetingNotesSession {
   }
   private async drain(): Promise<void> {
     if (this.snapshot.status === 'Conflict') throw new Error(this.snapshot.error ?? 'Notes conflict');
-    while (this.dirty && !this.disposed) {
+    while (!this.disposed && (this.dirty || this.imageImports.size)) {
+      if (this.imageImports.size) await this.waitForImageImports();
+      if (this.disposed || !this.dirty) continue;
       const version = this.pending?.version ?? this.version;
       // Capture authoritative blocks immediately, before any async conversion.
       const input: SaveNotesInput = this.pending?.input ?? {

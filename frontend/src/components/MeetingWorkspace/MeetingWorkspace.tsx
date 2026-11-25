@@ -49,15 +49,21 @@ export function MeetingWorkspace({ children }: { children: React.ReactNode }) {
     creating.current = true;
     setIsCreating(true);
     try {
-      const old = meetingId ? noteSessions.get(meetingId)?.getSnapshot() : null;
-      if (!copy) await flushAllNotes();
+      const original = meetingId ? noteSessions.get(meetingId) : undefined;
+      if (copy) await original?.waitForImageImports();
+      else await flushAllNotes();
+      const old = original?.getSnapshot();
       const draft = await invoke<{ id: string; title: string }>('api_create_meeting_draft', { title: copy && old ? `${old.title} (copy)` : null, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
       if (copy && old) {
         const copied = await loadNotesSession(draft.id);
         // A copied draft has no recording session or source ownership.
         const blocks = JSON.parse(JSON.stringify(old.blocks).replaceAll('meetily-note://', 'unavailable-note://'));
+        const detach = copied.setConverter(async blocks => {
+          const { BlockNoteEditor } = await import('@blocknote/core');
+          return BlockNoteEditor.create().blocksToMarkdownLossy(blocks);
+        });
         copied.edit(blocks, []);
-        await copied.flush();
+        try { await copied.flush(); } finally { detach(); }
         if (meetingId) {
           noteSessions.get(meetingId)?.dispose();
           noteSessions.delete(meetingId);

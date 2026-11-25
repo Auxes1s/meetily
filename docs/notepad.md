@@ -66,6 +66,11 @@ allow saving a copy or explicitly reloading the saved revision. Failed Markdown
 conversion cannot prevent the authoritative JSON from saving. Markdown and JSON
 export flush notes first. JSON preserves editor blocks and timestamp metadata.
 
+In **My notes**, paste a screenshot with Cmd/Ctrl+V or choose **Insert image**.
+PNG, JPEG, and WebP images up to 20 MiB are saved locally with the note. Markdown
+exports that include pictures create a companion folder. Move it with the
+`.md` file to keep the pictures visible. JSON exports include the image data.
+
 Shortcuts: Cmd/Ctrl+N creates a draft, Cmd/Ctrl+S saves, Cmd/Ctrl+Shift+T toggles
 transcripts, and Cmd/Ctrl+K focuses library search outside the editor. Inside the
 editor its link shortcut remains available. Timestamp inserts a link at the cursor

@@ -14,6 +14,33 @@ afterEach(() => sessions.splice(0).forEach(value => value.dispose()));
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 
 describe('acknowledged original-note saves', () => {
+  test('a flush waits for image insertion and saves the resulting block', async () => {
+    const writes: SaveNotesInput[] = [];
+    const value = session(async input => {
+      writes.push(input);
+      return { revision: 1, updated_at: 'one' };
+    });
+    let finishImport!: () => void;
+    const importing = new Promise<void>(resolve => { finishImport = resolve; });
+    void value.addImageImport(async () => {
+      await importing;
+      value.edit([...blocks('Text'), {
+        id: 'screenshot', type: 'image', content: undefined, children: [],
+        props: {
+          url: 'meetily-image://id', name: 'Screenshot', caption: '', showPreview: true,
+          previewWidth: 64, textAlignment: 'left', backgroundColor: 'default',
+        },
+      }]);
+    });
+    const saving = value.flush();
+    await tick();
+    expect(writes).toHaveLength(0);
+    finishImport();
+    await saving;
+    expect(writes).toHaveLength(1);
+    expect(writes[0].notes_json).toContain('meetily-image://id');
+    expect(writes[0].notes_plain_text).not.toContain('meetily-image://');
+  });
   test('cache pruning releases only clean inactive sessions and detached converters', async () => {
     const cache = new Map<string, MeetingNotesSession>();
     for (let i = 0; i < 12; i++) {

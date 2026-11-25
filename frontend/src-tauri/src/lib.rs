@@ -616,6 +616,8 @@ pub fn run() {
             database::notes_commands::api_save_meeting_notes,
             database::notes_commands::api_get_note_passage,
             database::notes_commands::api_export_meeting_notes,
+            database::note_images::api_import_note_image,
+            database::note_images::api_get_note_image,
             database::export::api_get_meeting_export_options,
             database::export::api_export_meeting,
             database::notes_commands::complete_notes_only_setup,

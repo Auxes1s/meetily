@@ -465,6 +465,11 @@ async fn retained_rows(conn: &mut SqliteConnection, meeting_id: &str) -> Result<
         .fetch_all(&mut *conn).await.map_err(|e| e.to_string())?;
     let mut result = BTreeMap::new();
     for (table,) in tables {
+        if table == "note_images" {
+            let images = super::note_images::retained_fingerprints(conn, meeting_id).await.map_err(|e| e.to_string())?;
+            result.insert(table, images);
+            continue;
+        }
         let columns = sqlx::query(&format!("PRAGMA table_info({})", quoted(&table))).fetch_all(&mut *conn).await.map_err(|e| e.to_string())?;
         let names: Vec<String> = columns.iter().map(|r| r.get("name")).collect();
         if names.is_empty() { continue; }

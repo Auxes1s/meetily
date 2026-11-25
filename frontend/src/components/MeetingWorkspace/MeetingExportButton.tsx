@@ -55,7 +55,10 @@ export function MeetingExportButton({ meetingId }: { meetingId: string }) {
         meeting_id: meetingId, format, document, include_transcript: includeTranscript,
         expected_approved_version_id: options.approved_version_id,
       });
-      if (generation === owner.current) setNotice(result.status === 'saved' ? 'Export saved.' : 'Export cancelled. No file was saved.');
+      if (generation === owner.current) {
+        if (result.status === 'cancelled') setNotice('Export cancelled. No file was saved.');
+        else setNotice(result.image_folder ? `Export saved. Keep the Markdown file with ${result.image_folder}.` : 'Export saved.');
+      }
     } catch (failure) { if (generation === owner.current) setError(failureMessage(failure)); }
     finally { saving.current = false; if (generation === owner.current) setBusy(false); }
   };
@@ -78,7 +81,7 @@ export function MeetingExportButton({ meetingId }: { meetingId: string }) {
           </> : <p className="text-sm leading-relaxed text-muted-foreground">Includes original notes, the full saved transcript, all document versions and their retained sources. Older summaries remain labeled unverified.</p>}
         </div>}
         {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
-        {notice && <p role="status" aria-live="polite" className="rounded-xl border border-primary/20 bg-primary/5 p-3 text-sm text-primary">{notice}</p>}
+        {notice && <p role="status" aria-live="polite" className="break-words rounded-xl border border-primary/20 bg-primary/5 p-3 text-sm text-primary">{notice}</p>}
         <DialogFooter>
           <Button size="sm" variant="outline" disabled={busy} onClick={() => close(false)}>Close</Button>
           {!options && error && <Button size="sm" variant="outline" onClick={() => { void show(); }}>Retry</Button>}

@@ -362,7 +362,7 @@ async fn all_pages_and_documents_share_a_single_wal_snapshot() {
     .await
     .unwrap();
     writer.commit().await.unwrap();
-    let record = read_record_snapshot(snapshot, "export-meeting")
+    let record = read_record_snapshot(snapshot, "export-meeting", true)
         .await
         .unwrap();
     assert_eq!(record.transcripts.len(), 1001);

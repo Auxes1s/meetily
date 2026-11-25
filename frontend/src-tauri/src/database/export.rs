@@ -1,6 +1,7 @@
 //! Portable meeting records. Export reads canonical data without adopting legacy
 //! summaries, indexing, or changing document/approval state.
 use super::{notes_commands::NoteLink, repositories::enhancement::EnhancementVersion};
+use super::note_images::{self, MarkdownImages, StoredImage};
 use crate::{
     audio::source::AudioSource,
     state::AppState,
@@ -28,7 +29,7 @@ pub struct ExportError {
     pub message: String,
 }
 impl ExportError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -74,7 +75,10 @@ fn original_selection() -> DocumentSelection {
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ExportResult {
-    Saved,
+    Saved {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        image_folder: Option<String>,
+    },
     Cancelled,
 }
 
@@ -138,6 +142,9 @@ pub struct ExportNotes {
     pub blocks: Option<Value>,
     #[sqlx(skip)]
     pub timestamp_links: Vec<ExportNoteLink>,
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) images: Vec<StoredImage>,
 }
 
 #[derive(Debug, Serialize)]
@@ -225,6 +232,12 @@ impl From<super::recording_sessions::RecordingSession> for ExportRecordingSessio
     }
 }
 
+impl ExportRequest {
+    fn includes_original_images(&self) -> bool {
+        self.format == ExportFormat::Json || self.document != DocumentSelection::Approved
+    }
+}
+
 fn coverage(status: &str) -> &'static str {
     match status {
         "recording" | "finalizing" => "incomplete_active",
@@ -268,12 +281,13 @@ pub async fn read_record(
     pool: &SqlitePool,
     meeting_id: &str,
 ) -> Result<MeetingRecord, ExportError> {
-    read_record_snapshot(pool.begin().await?, meeting_id).await
+    read_record_snapshot(pool.begin().await?, meeting_id, true).await
 }
 
 async fn read_record_snapshot(
     mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
     meeting_id: &str,
+    include_images: bool,
 ) -> Result<MeetingRecord, ExportError> {
     let mut meeting: ExportMeeting = sqlx::query_as("SELECT id,title,created_at,updated_at,status,started_at,ended_at,timezone,recording_session_id FROM meetings WHERE id=? AND status <> 'deleting' AND NOT EXISTS(SELECT 1 FROM meeting_deletion_tombstones WHERE meeting_id=meetings.id)")
         .bind(meeting_id).fetch_optional(&mut *tx).await?.ok_or_else(|| ExportError::new("not_found", "Meeting is unavailable or deletion is pending."))?;
@@ -315,6 +329,11 @@ async fn read_record_snapshot(
             warnings
                 .push("Original blocks are not an array; the raw saved text is preserved.".into());
             notes.blocks = None;
+        }
+        if include_images {
+            if let Some(blocks) = notes.blocks.as_ref().and_then(Value::as_array) {
+                notes.images = note_images::read_references(&mut tx, meeting_id, blocks, &mut warnings).await?;
+            }
         }
         notes.timestamp_links = links.into_iter().map(|link| {
             let passage = transcripts.iter().find(|p| p.recording_session_id.as_deref() == Some(&link.recording_session_id) && link.transcript_id.as_deref() == Some(&p.id))
@@ -608,6 +627,35 @@ fn validate_destination(
     Ok(())
 }
 
+pub(super) async fn managed_roots(app: &AppHandle, pool: &SqlitePool) -> Result<Vec<PathBuf>, ExportError> {
+    let app_data = app.path().app_data_dir().map_err(|_| {
+        ExportError::new("destination", "Application storage could not be checked.")
+    })?;
+    let folders: Vec<String> = sqlx::query_scalar("SELECT DISTINCT folder_path FROM meetings WHERE folder_path IS NOT NULL AND folder_path <> ''")
+        .fetch_all(pool).await?;
+    let mut roots = vec![app_data];
+    roots.extend(folders.into_iter().map(PathBuf::from));
+    Ok(roots)
+}
+
+pub(super) fn publish_export(
+    path: &Path,
+    extension: &str,
+    roots: &[PathBuf],
+    content: &[u8],
+    original_images: Option<&[StoredImage]>,
+) -> Result<ExportResult, ExportError> {
+    validate_destination(path, extension, roots)?;
+    let image_folder = if let Some(images) = original_images {
+        let markdown = std::str::from_utf8(content).expect("Markdown is generated as UTF-8");
+        MarkdownImages::new(markdown, images).write_to(path)?
+    } else {
+        atomic_write(path, content)?;
+        None
+    };
+    Ok(ExportResult::Saved { image_folder })
+}
+
 #[tauri::command]
 pub async fn api_export_meeting(
     app: AppHandle,
@@ -615,7 +663,8 @@ pub async fn api_export_meeting(
     request: ExportRequest,
 ) -> Result<ExportResult, ExportError> {
     use tauri_plugin_dialog::DialogExt;
-    let record = read_record(state.db_manager.pool(), &request.meeting_id).await?;
+    let pool = state.db_manager.pool();
+    let record = read_record_snapshot(pool.begin().await?, &request.meeting_id, request.includes_original_images()).await?;
     let content = record.content(&request)?;
     let extension = if request.format == ExportFormat::Markdown {
         "md"
@@ -668,17 +717,12 @@ pub async fn api_export_meeting(
             "Meeting is unavailable or deletion is pending.",
         )
     })?;
-    let mut managed_roots = vec![app.path().app_data_dir().map_err(|_| {
-        ExportError::new("destination", "Application storage could not be checked.")
-    })?];
-    let folders: Vec<String> = sqlx::query_scalar("SELECT DISTINCT folder_path FROM meetings WHERE folder_path IS NOT NULL AND folder_path <> ''")
-        .fetch_all(state.db_manager.pool()).await?;
-    managed_roots.extend(folders.into_iter().map(PathBuf::from));
+    let roots = managed_roots(&app, pool).await?;
     tauri::async_runtime::spawn_blocking(move || {
-        validate_destination(&path, extension, &managed_roots)?;
-        atomic_write(&path, &content)
+        let images = (request.format == ExportFormat::Markdown && request.includes_original_images())
+            .then(|| record.original_notes.as_ref().map_or(&[][..], |notes| notes.images.as_slice()));
+        publish_export(&path, extension, &roots, &content, images)
     })
     .await
-    .map_err(|_| ExportError::new("write", "The export could not be saved."))??;
-    Ok(ExportResult::Saved)
+    .map_err(|_| ExportError::new("write", "The export could not be saved."))?
 }

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqlitePool};
 use tauri::{AppHandle, Manager};
 use crate::state::AppState;
+use super::{deletion, export::{self, ExportResult}, note_images::{self, StoredImage}};
 
 #[derive(Debug, Serialize)]
 pub struct NotesError {
@@ -12,12 +13,15 @@ pub struct NotesError {
     pub current_revision: Option<i64>,
 }
 impl NotesError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self { code, message: message.into(), current_revision: None }
     }
 }
 impl From<sqlx::Error> for NotesError {
     fn from(error: sqlx::Error) -> Self { Self::new("database", error.to_string()) }
+}
+impl From<export::ExportError> for NotesError {
+    fn from(error: export::ExportError) -> Self { Self::new(error.code, error.message) }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -56,18 +60,23 @@ pub struct NotesSave {
 pub struct NotesCommit { pub revision: i64, pub updated_at: String }
 
 pub async fn load(pool: &SqlitePool, meeting_id: &str) -> Result<Option<NotesDocument>, NotesError> {
-    if sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM meetings WHERE id = ? AND status <> 'deleting'")
-        .bind(meeting_id).fetch_one(pool).await? == 0 {
+    let mut tx = pool.begin().await?;
+    let doc = load_snapshot(&mut tx, meeting_id).await?;
+    tx.commit().await?;
+    Ok(doc)
+}
+
+async fn load_snapshot(db: &mut sqlx::SqliteConnection, meeting_id: &str) -> Result<Option<NotesDocument>, NotesError> {
+    if sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM meetings WHERE id = ? AND status <> 'deleting' AND NOT EXISTS (SELECT 1 FROM meeting_deletion_tombstones WHERE meeting_id = meetings.id)")
+        .bind(meeting_id).fetch_one(&mut *db).await? == 0 {
         return Err(NotesError::new("not_found", "Meeting not found"));
     }
-    let mut tx = pool.begin().await?;
     let mut doc = sqlx::query_as::<_, NotesDocument>("SELECT * FROM meeting_notes WHERE meeting_id = ?")
-        .bind(meeting_id).fetch_optional(&mut *tx).await?;
+        .bind(meeting_id).fetch_optional(&mut *db).await?;
     if let Some(ref mut doc) = doc {
         doc.links = sqlx::query_as("SELECT * FROM meeting_note_links WHERE meeting_id = ?")
-            .bind(meeting_id).fetch_all(&mut *tx).await?;
+            .bind(meeting_id).fetch_all(&mut *db).await?;
     }
-    tx.commit().await?;
     Ok(doc)
 }
 
@@ -132,6 +141,7 @@ pub async fn save(pool: &SqlitePool, input: NotesSave) -> Result<NotesCommit, No
             .bind(&link.id).bind(&input.meeting_id).bind(&link.block_id).bind(&link.recording_session_id)
             .bind(link.recording_offset).bind(transcript_id).execute(&mut *tx).await?;
     }
+    note_images::attach_references(&mut tx, &input.meeting_id, blocks).await?;
     sqlx::query("UPDATE meetings SET updated_at = ?, title = COALESCE(?, title) WHERE id = ?").bind(&now).bind(&input.title).bind(&input.meeting_id).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(NotesCommit { revision: input.base_revision + 1, updated_at: now })
@@ -199,23 +209,59 @@ pub async fn api_get_note_passage(state: tauri::State<'_, AppState>, meeting_id:
     Ok(rows.into_iter().map(|(id, text, time, offset, folder)| serde_json::json!({"id": id, "text": text, "audio_start_time": time,"timeline_offset":offset,"recording_session_id":link.recording_session_id,"recording_folder":folder})).collect())
 }
 
+#[derive(Serialize)]
+struct OriginalNotesExport<'a> {
+    schema_version: u32,
+    meeting_id: &'a str,
+    revision: i64,
+    blocks: serde_json::Value,
+    timestamp_links: Vec<NoteLink>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    images: &'a Vec<StoredImage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+}
+
 #[tauri::command]
-pub async fn api_export_meeting_notes(app: AppHandle, state: tauri::State<'_, AppState>, meeting_id: String, format: String) -> Result<(), NotesError> {
+pub async fn api_export_meeting_notes(app: AppHandle, state: tauri::State<'_, AppState>, meeting_id: String, format: String) -> Result<ExportResult, NotesError> {
     use tauri_plugin_dialog::DialogExt;
-    let doc = load(state.db_manager.pool(), &meeting_id).await?.ok_or_else(|| NotesError::new("not_found", "Write and save notes before exporting"))?;
-    let (extension, content) = match format.as_str() {
-        "markdown" => ("md", doc.notes_markdown.ok_or_else(|| NotesError::new("conversion", "Markdown conversion is unavailable. Export JSON to preserve all notes."))?),
-        "json" => ("json", serde_json::json!({"schema_version": 1, "meeting_id": meeting_id, "revision": doc.revision, "blocks": serde_json::from_str::<serde_json::Value>(doc.notes_json.as_deref().unwrap_or("[]")).map_err(|_| NotesError::new("invalid_document", "Stored note JSON is malformed"))?, "timestamp_links": doc.links}).to_string()),
+    let extension = match format.as_str() {
+        "markdown" => "md",
+        "json" => "json",
         _ => return Err(NotesError::new("invalid_format", "Unsupported export format")),
     };
+    let pool = state.db_manager.pool();
+    let mut tx = pool.begin().await?;
+    let doc = load_snapshot(&mut tx, &meeting_id).await?
+        .ok_or_else(|| NotesError::new("not_found", "Write and save notes before exporting"))?;
+    let blocks = serde_json::from_str::<serde_json::Value>(doc.notes_json.as_deref().unwrap_or("[]"));
+    let mut warnings = Vec::new();
+    let images = match blocks.as_ref().ok().and_then(serde_json::Value::as_array) {
+        Some(blocks) => note_images::read_references(&mut tx, &meeting_id, blocks, &mut warnings).await?,
+        None => Vec::new(),
+    };
+    tx.commit().await?;
+    let content = if extension == "md" {
+        doc.notes_markdown.ok_or_else(|| NotesError::new("conversion", "Markdown conversion is unavailable. Export JSON to preserve all notes."))?.into_bytes()
+    } else {
+        serde_json::to_vec(&OriginalNotesExport {
+            schema_version: 1, meeting_id: &meeting_id, revision: doc.revision,
+            blocks: blocks.map_err(|_| NotesError::new("invalid_document", "Stored note JSON is malformed"))?,
+            timestamp_links: doc.links, images: &images, warnings,
+        }).map_err(|e| NotesError::new("export", e.to_string()))?
+    };
+    let dialog_app = app.clone();
+    let destination = tauri::async_runtime::spawn_blocking(move || {
+        dialog_app.dialog().file().set_file_name(format!("meeting-notes.{extension}"))
+            .add_filter("Meeting notes", &[extension]).blocking_save_file()
+    }).await.map_err(|e| NotesError::new("export", e.to_string()))?;
+    let Some(destination) = destination else { return Ok(ExportResult::Cancelled); };
+    let path = destination.into_path().map_err(|e| NotesError::new("export", e.to_string()))?;
+    let _lease = deletion::acquire_meeting_artifact_write(pool, &meeting_id).await
+        .map_err(|e| NotesError::new("not_found", e))?;
+    let roots = export::managed_roots(&app, pool).await?;
     tauri::async_runtime::spawn_blocking(move || {
-        let path = app.dialog().file().set_file_name(format!("meeting-notes.{extension}"))
-            .add_filter("Meeting notes", &[extension]).blocking_save_file();
-        if let Some(path) = path {
-            let path = path.into_path().map_err(|e| NotesError::new("export", e.to_string()))?;
-            super::export::atomic_write(&path, content.as_bytes()).map_err(|e| NotesError::new("export", e.message))?;
-        }
-        Ok::<(), NotesError>(())
-    }).await.map_err(|e| NotesError::new("export", e.to_string()))??;
-    Ok(())
+        let images = (extension == "md").then_some(images.as_slice());
+        export::publish_export(&path, extension, &roots, &content, images).map_err(NotesError::from)
+    }).await.map_err(|e| NotesError::new("export", e.to_string()))?
 }

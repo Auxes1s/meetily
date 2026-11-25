@@ -1,10 +1,11 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import type { PartialBlock, Block } from "@blocknote/core";
 import { useCreateBlockNote } from "@blocknote/react";
 import { BlockNoteView } from "@blocknote/shadcn";
 import type { BlockNoteEditor } from '@blocknote/core';
+import { createNoteImageResolver, pastedImageFiles } from '@/lib/note-images';
 import "@blocknote/shadcn/style.css";
 
 interface EditorProps {
@@ -13,12 +14,27 @@ interface EditorProps {
   editable?: boolean;
   onReady?: (editor: BlockNoteEditor) => void | (() => void);
   onMarkerClick?: (id: string) => void;
+  onPasteImages?: (editor: BlockNoteEditor, files: File[]) => void;
 }
 
-export default function Editor({ initialContent, onChange, editable = true, onReady, onMarkerClick }: EditorProps) {
+export default function Editor({ initialContent, onChange, editable = true, onReady, onMarkerClick, onPasteImages }: EditorProps) {
+  const pasteImages = useRef(onPasteImages);
+  pasteImages.current = onPasteImages;
+  const noteImagesEnabled = Boolean(onPasteImages);
+  const images = useMemo(() => noteImagesEnabled ? createNoteImageResolver() : null, [noteImagesEnabled]);
+  useEffect(() => () => images?.dispose(), [images]);
   const editor = useCreateBlockNote({
     initialContent: initialContent?.length ? initialContent as PartialBlock[] : undefined,
-  });
+    ...(images && {
+      resolveFileUrl: images.resolve,
+      pasteHandler: ({ event, editor, defaultPasteHandler }) => {
+        const files = pastedImageFiles(event.clipboardData);
+        if (!files.length || !pasteImages.current) return defaultPasteHandler();
+        pasteImages.current(editor, files);
+        return true;
+      },
+    }),
+  }, [images]);
   useEffect(() => onReady?.(editor), [editor, onReady]);
 
   // Handle content changes

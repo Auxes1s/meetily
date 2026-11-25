@@ -5,6 +5,7 @@ pub mod repositories;
 pub mod setup;
 
 pub mod notes_commands;
+pub(crate) mod note_images;
 pub mod deletion;
 pub mod library;
 pub mod workspace_commands;

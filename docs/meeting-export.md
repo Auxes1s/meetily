@@ -36,6 +36,12 @@ preserve its saved blocks. JSON retains exact stored document/source strings
 alongside parsed projections when readable. Malformed historical JSON produces
 a warning and remains available as raw text.
 
+Markdown exports containing original note images use relative links to a
+companion folder. Keep that folder beside the Markdown file when moving or
+sharing it. JSON includes images referenced by the exported original note revision
+in the optional `original_notes.images` array. Each entry contains `id`,
+`mime_type`, and `data_base64`.
+
 Save to a local `.md` or `.json` file outside application data and managed
 recording folders. Suggested filenames retain Unicode while replacing invalid
 Windows characters and protecting reserved names. Publication uses a synced

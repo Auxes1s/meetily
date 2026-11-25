@@ -16,7 +16,7 @@ export interface MeetingExportOptions {
   status: string;
   approved_version_id: string | null;
 }
-export type MeetingExportResult = { status: 'saved' } | { status: 'cancelled' };
+export type MeetingExportResult = { status: 'saved'; image_folder?: string } | { status: 'cancelled' };
 export type ExportJson = null | boolean | number | string | ExportJson[] | { [key: string]: ExportJson };
 export interface ExportPassage {
   id: string;
@@ -42,6 +42,7 @@ export interface MeetingRecordExport {
     notes_json: string | null; notes_markdown: string | null; notes_plain_text: string | null;
     conversion_status: string; revision: number; created_at: string; updated_at: string;
     blocks: ExportJson | null; timestamp_links: (NoteLink & { passage: ExportPassage | null })[];
+    images?: { id: string; mime_type: string; data_base64: string }[];
   } | null;
   transcripts: (ExportPassage & {
     timestamp: string; recording_session_id: string | null; sequence_id: number | null;
